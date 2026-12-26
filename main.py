@@ -1,4 +1,6 @@
-import requests
+import asyncio
+from io import BytesIO
+from html import escape
 import json
 import subprocess
 import os
@@ -7,7 +9,8 @@ import analyse as an
 
 from dotenv import find_dotenv, load_dotenv
 from reportlab.lib.pagesizes import letter
-from reportlab.pdfgen import canvas
+from reportlab.platypus import Paragraph, SimpleDocTemplate
+from reportlab.lib.styles import getSampleStyleSheet
 from typing import Final
 from telegram import Update
 from telegram.ext import Application, CommandHandler, MessageHandler, filters, ContextTypes
@@ -64,114 +67,51 @@ async def handle_message(update: Update, context: ContextTypes):
   print('Bot:', response)
   await update.message.reply_text(response)
 
-# Voice Note Handler    
-async def handle_audio_message(update: Update, context: ContextTypes):
-  message_type: str = update.message.chat.type
-  chat_id: str = update.message.chat.id
-  voice_file_id: str = update.message.voice.file_id
-  voice_file_size: str = update.message.voice.file_size
-  voice_file_name: str = 'voice-'+voice_file_id+'.oga'
-  voice_file_name_wav : str = 'voice-'+voice_file_id+'.wav'
+def transcribe(voice):
+    converted = subprocess.run(
+        ["ffmpeg", "-loglevel", "error", "-i", "pipe:0", "-ac", "1",
+         "-ar", "16000", "-f", "s16le", "pipe:1"],
+        input=voice, stdout=subprocess.PIPE, check=True, timeout=45,
+    )
+    recognizer = sr.Recognizer()
+    recognizer.operation_timeout = 45
+    return recognizer.recognize_google(sr.AudioData(converted.stdout, 16000, 2), language="en")
 
-  # Download file from the given endpoint in Update response
-  new_file = await context.bot.get_file(update.message.voice.file_id)
-  response = requests.get(new_file.file_path)
-  
-  if response.status_code == 200:
-    # Write the content of the response to a file
-    with open('voice-'+voice_file_id+'.oga', 'wb') as audio_file:  # change the file name and extension as needed
-        audio_file.write(response.content)
-    print("Audio file downloaded successfully.")
-  else:
-    print(f"Failed to download the file. Status code: {response.status_code}")
-  
-  # Convert .OGA to .WAV for Speech Recognition
-  convert_oga_to_wav('voice-'+voice_file_id+'.oga','voice-'+voice_file_id+'.wav')
-  
-  r = sr.Recognizer()  
-  
-  with sr.AudioFile('voice-'+voice_file_id+'.wav') as source:
-    audio = r.record(source)
-  
-  try:
-      sFinalResult = r.recognize_google(audio,language = 'en')
-      print("Text: " + sFinalResult)
-  except sr.UnknownValueError as e:
-      print(f"Speech Recognition could not understand audio (UnknownValueError): {e}")
-  except sr.RequestError as e:
-      print(f"Could not request results from Google Web Speech API (RequestError): {e}")
-  
-  # Log users
-  # print(f'Voice message ({update.message.chat.id}) in {message_type}: "file id {voice_file_id} and file size {voice_file_size} in bytes" ')
-  
-  response: str = 'Thank you for the audio. Here is the analysis based on it'
-  
-  analysis_json : json = an.get_completion(sFinalResult)
-  print('Bot: ', response)
-  await update.message.reply_text(response)
-  await generate_and_send_pdf(analysis_json,voice_file_id,chat_id)
-  await delete_file(voice_file_name)
-  await delete_file(voice_file_name_wav)
-  
 
-def convert_oga_to_wav(input_oga_file, output_wav_file):
-  try:
-    # Command to convert OGA to WAV
-    command = ['ffmpeg', '-i', input_oga_file, output_wav_file]
-    
-    # Execute the command
-    subprocess.run(command, check=True)
-  except subprocess.CalledProcessError as e:
-    print(f"An error occurred during conversion: {e}")
+def render_analysis(analysis_json):
+    report = BytesIO()
+    styles = getSampleStyleSheet()
+    parts = [Paragraph("English coaching report", styles["Title"])]
+    for category, item in json.loads(analysis_json).items():
+        heading = f"{escape(category)}: {item['score']}/10"
+        parts.extend([Paragraph(heading, styles["Heading2"]),
+                      Paragraph(escape(item["suggestion"]), styles["BodyText"])])
+    SimpleDocTemplate(report, pagesize=letter).build(parts)
+    return report.getvalue()
 
-async def generate_and_send_pdf(analysis_json : json,file_id,chat_id):
-  # Sample JSON data
-  # json_data = '{"name": "John", "age": 30, "city": "New York"}'
-  data = json.loads(analysis_json)
-  print(analysis_json)
-  # Create a PDF file
-  pdf_file = "output-"+file_id+".pdf"
-  c = canvas.Canvas(pdf_file, pagesize=letter)
-  width, height = letter
 
-  # Add JSON data to PDF
-  y_position = height - 40  # Start position for the first line
-  for key, value in data.items():
-      text = f"{key}: {value}"
-      c.drawString(30, y_position, text)
-      y_position -= 20
+async def handle_audio_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    message = update.message
+    try:
+        audio = await context.bot.get_file(message.voice.file_id)
+        voice = await audio.download_as_bytearray()
+        transcript = await asyncio.to_thread(transcribe, voice)
+        result = await asyncio.to_thread(an.get_completion, transcript)
+        report = await asyncio.to_thread(render_analysis, result)
+    except sr.UnknownValueError:
+        await message.reply_text("I couldn't understand that recording. Please try again.")
+        return
+    except Exception as exc:
+        # Avoid logging transcripts, provider messages or authenticated file URLs.
+        print("Voice analysis failed:", type(exc).__name__)
+        await message.reply_text("I couldn't generate a report. Please try again later.")
+        return
+    await message.reply_document(document=report, filename="english-coaching.pdf")
 
-  # Save the PDF file
-  c.save()
-  print(f"PDF file '{pdf_file}' created.")  
-  await send_pdf(TOKEN,chat_id,pdf_file)
-  
-
-async def send_pdf(bot_token, chat_id, pdf_file_path):
-  url = f"https://api.telegram.org/bot{bot_token}/sendDocument"
-  with open(pdf_file_path, 'rb') as pdf_file:
-      files = {'document': pdf_file}
-      data = {'chat_id': chat_id}
-      response = requests.post(url, files=files, data=data)
-
-  if response.status_code == 200:
-      print("File sent successfully.")
-  else:
-      print(f"Failed to send the file. Status code: {response.status_code}")
-  await delete_file(pdf_file_path)
-
-async def delete_file(file_path):
-  # Check if file exists
-  if os.path.exists(file_path):
-      # Delete the file
-      os.remove(file_path)
-      print(f"File '{file_path}' has been deleted.")
-  else:
-      print(f"The file '{file_path}' does not exist.")
 
 # Error handler
 async def error(update: Update, context: ContextTypes):
-    print(f'Update {update} caused error: {context.error}')
+    print("Bot error:", type(context.error).__name__)
 
 
 def main():
